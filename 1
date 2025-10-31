@@ -1,0 +1,242 @@
+import telebot
+from telebot import types
+import json
+import datetime
+import os
+from collections import defaultdict
+
+# Инициализация бота
+TOKEN = 'YOUR_BOT_TOKEN_HERE'
+bot = telebot.TeleBot(TOKEN)
+
+# Хранилище данных (в реальном проекте лучше использовать БД)
+POLLS_FILE = 'polls.json'
+USER_VOTES_FILE = 'user_votes.json'
+
+# Загрузка данных из файлов
+def load_data(filename):
+    if os.path.exists(filename):
+        with open(filename, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    return {}
+
+def save_data(data, filename):
+    with open(filename, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+# Загрузка существующих данных
+polls = load_data(POLLS_FILE)
+user_votes = load_data(USER_VOTES_FILE)
+
+class PollManager:
+    def __init__(self):
+        self.polls = polls
+        self.user_votes = user_votes
+    
+    def create_poll(self, poll_id, question, options):
+        self.polls[poll_id] = {
+            'question': question,
+            'options': options,
+            'votes': {option: [] for option in options},
+            'created_at': datetime.datetime.now().isoformat()
+        }
+        save_data(self.polls, POLLS_FILE)
+    
+    def vote(self, poll_id, user_id, username, option):
+        # Удаляем предыдущий голос пользователя
+        self.remove_vote(poll_id, user_id)
+        
+        # Добавляем новый голос
+        vote_data = {
+            'user_id': user_id,
+            'username': username,
+            'timestamp': datetime.datetime.now().isoformat()
+        }
+        
+        self.polls[poll_id]['votes'][option].append(vote_data)
+        
+        # Сохраняем информацию о голосе пользователя
+        if str(user_id) not in self.user_votes:
+            self.user_votes[str(user_id)] = {}
+        self.user_votes[str(user_id)][poll_id] = option
+        
+        save_data(self.polls, POLLS_FILE)
+        save_data(self.user_votes, USER_VOTES_FILE)
+    
+    def remove_vote(self, poll_id, user_id):
+        user_id_str = str(user_id)
+        if user_id_str in self.user_votes and poll_id in self.user_votes[user_id_str]:
+            previous_option = self.user_votes[user_id_str][poll_id]
+            # Удаляем голос из опроса
+            self.polls[poll_id]['votes'][previous_option] = [
+                vote for vote in self.polls[poll_id]['votes'][previous_option]
+                if vote['user_id'] != user_id
+            ]
+            # Удаляем информацию о голосе пользователя
+            del self.user_votes[user_id_str][poll_id]
+    
+    def get_poll_results(self, poll_id):
+        poll = self.polls[poll_id]
+        total_votes = sum(len(votes) for votes in poll['votes'].values())
+        
+        results = []
+        for option, votes in poll['votes'].items():
+            vote_count = len(votes)
+            percentage = (vote_count / total_votes * 100) if total_votes > 0 else 0
+            results.append({
+                'option': option,
+                'count': vote_count,
+                'percentage': percentage,
+                'voters': votes
+            })
+        
+        return results, total_votes
+    
+    def get_user_vote(self, poll_id, user_id):
+        user_id_str = str(user_id)
+        if user_id_str in self.user_votes and poll_id in self.user_votes[user_id_str]:
+            return self.user_votes[user_id_str][poll_id]
+        return None
+
+poll_manager = PollManager()
+
+# Команда для создания опроса
+@bot.message_handler(commands=['create_poll'])
+def create_poll(message):
+    chat_id = message.chat.id
+    poll_id = f"poll_{chat_id}_{message.id}"
+    
+    # Пример опроса (можно изменить)
+    question = "Какой ваш любимый язык программирования?"
+    options = ["Python", "JavaScript", "Java", "C++", "Другой"]
+    
+    poll_manager.create_poll(poll_id, question, options)
+    
+    # Создаем клавиатуру с вариантами ответа
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    buttons = []
+    for option in options:
+        buttons.append(types.InlineKeyboardButton(option, callback_data=f"vote:{poll_id}:{option}"))
+    
+    # Добавляем кнопку для просмотра результатов
+    buttons.append(types.InlineKeyboardButton("📊 Результаты", callback_data=f"results:{poll_id}"))
+    
+    markup.add(*buttons)
+    
+    bot.send_message(chat_id, f"📊 {question}", reply_markup=markup)
+
+# Обработчик голосования
+@bot.callback_query_handler(func=lambda call: call.data.startswith('vote:'))
+def handle_vote(call):
+    _, poll_id, option = call.data.split(':')
+    user_id = call.from_user.id
+    username = call.from_user.username or call.from_user.first_name
+    
+    # Голосуем
+    poll_manager.vote(poll_id, user_id, username, option)
+    
+    # Обновляем сообщение с опросом
+    update_poll_message(call.message, poll_id)
+    
+    bot.answer_callback_query(call.id, f"Вы проголосовали за: {option}")
+
+# Обработчик просмотра результатов
+@bot.callback_query_handler(func=lambda call: call.data.startswith('results:'))
+def show_results(call):
+    _, poll_id = call.data.split(':')
+    
+    results, total_votes = poll_manager.get_poll_results(poll_id)
+    poll = poll_manager.polls[poll_id]
+    
+    response = f"📊 {poll['question']}\n\n"
+    response += f"Всего голосов: {total_votes}\n\n"
+    
+    for result in results:
+        bar = "█" * int(result['percentage'] / 10)
+        response += f"{result['option']}:\n"
+        response += f"{bar} {result['percentage']:.1f}% ({result['count']} голосов)\n\n"
+    
+    # Добавляем информацию о времени голосования
+    response += "⏰ Время голосования участников:\n"
+    for result in results:
+        if result['voters']:
+            response += f"\n{result['option']}:\n"
+            for voter in result['voters']:
+                time = datetime.datetime.fromisoformat(voter['timestamp']).strftime("%H:%M:%S")
+                response += f"  👤 {voter['username']} - {time}\n"
+    
+    bot.send_message(call.message.chat.id, response)
+    bot.answer_callback_query(call.id)
+
+def update_poll_message(message, poll_id):
+    results, total_votes = poll_manager.get_poll_results(poll_id)
+    poll = poll_manager.polls[poll_id]
+    
+    # Создаем обновленную клавиатуру
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    buttons = []
+    
+    for option in poll['options']:
+        # Находим результаты для этой опции
+        option_results = next((r for r in results if r['option'] == option), None)
+        vote_count = option_results['count'] if option_results else 0
+        
+        # Проверяем, голосовал ли текущий пользователь за эту опцию
+        user_vote = poll_manager.get_user_vote(poll_id, message.chat.id)
+        emoji = "✅ " if user_vote == option else ""
+        
+        button_text = f"{emoji}{option} ({vote_count})"
+        buttons.append(types.InlineKeyboardButton(button_text, callback_data=f"vote:{poll_id}:{option}"))
+    
+    buttons.append(types.InlineKeyboardButton("📊 Результаты", callback_data=f"results:{poll_id}"))
+    buttons.append(types.InlineKeyboardButton("🔄 Переголосовать", callback_data=f"revote:{poll_id}"))
+    
+    markup.add(*buttons)
+    
+    # Обновляем сообщение
+    try:
+        bot.edit_message_text(
+            chat_id=message.chat.id,
+            message_id=message.message_id,
+            text=f"📊 {poll['question']}\n\nГолосов: {total_votes}",
+            reply_markup=markup
+        )
+    except Exception as e:
+        print(f"Error updating message: {e}")
+
+# Обработчик переголосования
+@bot.callback_query_handler(func=lambda call: call.data.startswith('revote:'))
+def handle_revote(call):
+    _, poll_id = call.data.split(':')
+    user_id = call.from_user.id
+    
+    # Удаляем текущий голос пользователя
+    poll_manager.remove_vote(poll_id, user_id)
+    
+    # Обновляем сообщение
+    update_poll_message(call.message, poll_id)
+    
+    bot.answer_callback_query(call.id, "Ваш голос удален. Можете проголосовать снова!")
+
+# Команда помощи
+@bot.message_handler(commands=['help', 'start'])
+def send_help(message):
+    help_text = """
+🤖 Бот для проведения опросов
+
+Доступные команды:
+/create_poll - Создать новый опрос
+/help - Показать эту справку
+
+Возможности:
+✅ Несколько вариантов ответа
+✅ Возможность переголосовать
+✅ Показ времени голосования для каждого участника
+✅ Реальные результаты в реальном времени
+"""
+    bot.send_message(message.chat.id, help_text)
+
+# Запуск бота
+if __name__ == '__main__':
+    print("Бот запущен...")
+    bot.polling(none_stop=True)
